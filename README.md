@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078d4.svg)](#requirements)
 
-A standalone DeepSeek Harness bundle that hides the `pwsh` tool and replaces it with a real `bash` tool for Windows, powered by [Niubash](https://github.com/unixwin/niubash) and its bundled WinuxCmd utilities.
+A standalone DeepSeek Harness bundle that hides the `pwsh` tool and replaces it with a real `bash` tool for Windows, powered by a self-provisioning [Niubash](https://github.com/unixwin/niubash) and WinuxCmd runtime.
 
 The bundle has no npm dependencies, does not import `dsh-ops`, and registers no `ops_*` tools. Its only model-facing tool is named `bash`.
 
@@ -23,6 +23,7 @@ powershell.exe -NoProfile -NonInteractive -Command 'Get-ItemProperty ...'
 ## Features
 
 - **Native Bash tool.** Registers `bash`; each call starts a fresh non-interactive `niu.exe -c <command>` process.
+- **Self-provisioning runtime.** If no Niubash payload is installed, the bundle downloads its pinned payload from the [project release](https://github.com/MrXie1109/dsh-bash-niubash/releases/tag/v0.2.0), verifies the archive SHA-256, and unpacks it under `DSH_HOME/dsh-bash-niubash/`. No `dsh-ops` installation is required.
 - **Built-in Unix toolchain.** Prepends the Niubash `winuxcmd/usr/bin` and `winuxcmd/bin` directories to `PATH`, so `ls`, `grep`, `sed`, `awk`, `find`, `xargs`, `rg`, `fd`, and `git` resolve from the payload.
 - **Actually disables the model-facing PowerShell tool.** `pwsh` is removed per agent with `ctx.tools.restrict()` and independently denied at dispatch by `ctx.tools.guard()`.
 - **Works for old and new agents.** Existing agents are masked at activation; future agents are masked on `agent/created` and cleaned up on `agent/disposed`.
@@ -57,13 +58,11 @@ pwsh is disabled by dsh-bash-niubash. Use the bash tool for shell commands.
 ## Requirements
 
 - DeepSeek Harness with the Host plugin API used here; verified on `0.3.0-rc.4` (Desktop profile).
-- Windows with x64 Niubash payload. Windows ARM64 lookup exists in the code but has not been tested.
+- Windows x64. Windows ARM64 lookup exists in the code but has not been tested.
 - Node.js 20 or newer for the test suite.
-- A Niubash portable tree containing both:
-  - `niu.exe`
-  - `winuxcmd/usr/bin/winuxcmd.exe`
+- `curl` and `tar` on `PATH` for automatic runtime provisioning (both ship with supported Windows versions).
 
-The plugin itself does not bundle the binaries.
+A local payload is optional. When present, it must contain `niu.exe` and `winuxcmd/usr/bin/winuxcmd.exe` in the same directory layout.
 
 ## Install
 
@@ -79,18 +78,28 @@ The bundle patch is:
       config: {}
 ```
 
-3. Start a new agent or session so its tool table is rebuilt from the live registry. Existing agents are masked immediately, but a model step whose tool declarations were already fixed keeps those declarations until the next step or session.
+3. Start a new agent or session so its tool table is rebuilt from the live registry. Existing agents are masked immediately, but a model step whose tool declarations were already fixed keeps those declarations until the next step or session. On a machine with no local Niubash payload, the plugin starts provisioning `v1.5.0` automatically; the first `bash` call waits for that download and extraction to finish.
 
-## Locating Niubash
+## Runtime discovery and automatic download
 
 The default search order is:
 
 1. `bashPath` from the bundle config, resolved relative to the DSH profile directory when not absolute.
-2. `<DSH_PROFILE_DIR>/node_modules/dsh-ops/runtime/win32-x64/niubash/niu.exe`
-3. `<DSH_PROFILE_DIR>/node_modules/dsh-ops/runtime/win32-arm64/niubash/niu.exe`
-4. `<DSH_HOME>/dsh-ops/shells/niubash/niu.exe`
+2. `<DSH_HOME>/dsh-bash-niubash/niubash-v1.5.0-win-x64/niu.exe` — the bundle-managed runtime.
+3. `<DSH_PROFILE_DIR>/node_modules/dsh-ops/runtime/win32-x64/niubash/niu.exe`
+4. `<DSH_PROFILE_DIR>/node_modules/dsh-ops/runtime/win32-arm64/niubash/niu.exe`
+5. `<DSH_HOME>/dsh-ops/shells/niubash/niu.exe` and prepared `dsh-ops` payload caches.
 
-The `dsh-ops` package is only one possible location where the Niubash payload happens to ship. This bundle does not call or import any `dsh-ops` API. For a standalone payload, point `bashPath` at its `niu.exe`:
+The `dsh-ops` locations are only optional reuse paths for machines that already have Niubash through that package. This bundle does not call or import any `dsh-ops` API. If no local payload is found, it downloads:
+
+```text
+https://github.com/MrXie1109/dsh-bash-niubash/releases/download/v0.2.0/niubash-win-x64-v1.5.0.tar.gz
+SHA-256: a28d6a78c708354e55f9d911bc228d2e967e306e174c18a208745503a57bd10a
+```
+
+The archive is unpacked once to `<DSH_HOME>/dsh-bash-niubash/niubash-v1.5.0-win-x64/` and reused afterwards. SHA-256 is checked before extraction. The release archive contains the Niubash 1.5.0 x64 payload, its WinuxCmd utilities, and upstream license files.
+
+For a custom or offline payload, point `bashPath` at its `niu.exe`:
 
 ```yaml
 - id: dsh-bash-niubash
@@ -99,6 +108,15 @@ The `dsh-ops` package is only one possible location where the Niubash payload ha
 ```
 
 The directory containing `niu.exe` must also contain `winuxcmd/usr/bin/winuxcmd.exe`.
+
+Optional configuration:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `bashPath` | auto | Explicit `niu.exe` path. |
+| `autoDownload` | `true` | Set `false` to disable network provisioning and require a local payload. |
+| `downloadUrl` | pinned project release asset | Override the archive URL for mirrors or testing. |
+| `sha256` | pinned SHA-256 above | Expected archive digest; update together with `downloadUrl`. |
 
 ## Tool reference
 
@@ -127,6 +145,7 @@ This bundle hides and denies the DeepSeek Harness tool named `pwsh`. It does not
 ## Limitations
 
 - Foreground execution only; there is no `run_in_background` or Jobs integration.
+- The first run without a local payload needs network access and waits for the archive download and extraction. Automatic provisioning relies on `curl` and `tar` being available on `PATH`.
 - The tool runs through the Host subprocess service but does not add its own filesystem sandbox confinement layer. Host permissions and policy still apply to the process.
 - Only the Windows x64 desktop layout has been exercised end to end. The ARM64 candidate path is untested.
 - Tool descriptions and errors are English; plugin manager titles/descriptions are localized in English and Simplified Chinese.
@@ -142,4 +161,4 @@ The test suite uses a temporary fake Niubash tree and a mocked subprocess servic
 
 ## License
 
-[MIT](LICENSE). Niubash and WinuxCmd remain under their respective upstream licenses; this repository contains no bundled binaries.
+[MIT](LICENSE). Niubash and WinuxCmd remain under their respective upstream licenses. The source repository contains no bundled binaries; the redistributable payload is attached to the GitHub release together with its upstream license files.

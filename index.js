@@ -1,10 +1,14 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 export const name = 'dsh-bash-niubash';
 export const inject = ['tools'];
 
+const execFileAsync = promisify(execFile);
 const TOOL_NAME = 'bash';
 const BLOCKED_TOOL = 'pwsh';
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -12,6 +16,13 @@ const MAX_TIMEOUT_MS = 600_000;
 const GRACE_MS = 3_000;
 const MAX_OUTPUT_BYTES = 64_000;
 const MAX_SPILL_BYTES = 64 * 1024 * 1024;
+const PLUGIN_VERSION = '0.2.0';
+const NIUBASH_VERSION = '1.5.0';
+const NIUBASH_ARCHIVE = `niubash-win-x64-v${NIUBASH_VERSION}.tar.gz`;
+const NIUBASH_SHA256 = 'a28d6a78c708354e55f9d911bc228d2e967e306e174c18a208745503a57bd10a';
+const DEFAULT_DOWNLOAD_URL = `https://github.com/MrXie1109/dsh-bash-niubash/releases/download/v${PLUGIN_VERSION}/${NIUBASH_ARCHIVE}`;
+const DOWNLOAD_TIMEOUT_MS = 300_000;
+const provisioning = new Map();
 
 const errorMessage = (error) => error instanceof Error ? error.message : String(error);
 
@@ -22,8 +33,27 @@ function profileDirectory() {
   return path.join(home, 'profiles', process.env.DSH_PROFILE || 'desktop');
 }
 
-function resolveRuntime(rawConfig = {}) {
+function dshHomeDirectory() {
+  return path.resolve(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'));
+}
+
+function runtimeAt(file) {
+  if (typeof file !== 'string' || file === '') return undefined;
+  const absolute = path.resolve(file);
+  if (!fs.statSync(absolute, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const root = path.dirname(absolute);
+  const command = path.join(root, 'winuxcmd', 'usr', 'bin', 'winuxcmd.exe');
+  if (!fs.statSync(command, { throwIfNoEntry: false })?.isFile()) return undefined;
+  return { file: absolute, root, command };
+}
+
+function managedRuntimeTarget() {
+  return path.join(dshHomeDirectory(), 'dsh-bash-niubash', `niubash-v${NIUBASH_VERSION}-win-x64`);
+}
+
+function findLocalRuntime(rawConfig = {}) {
   const profile = profileDirectory();
+  const home = dshHomeDirectory();
   const configured = typeof rawConfig.bashPath === 'string' && rawConfig.bashPath.trim() !== ''
     ? rawConfig.bashPath.trim()
     : undefined;
@@ -31,20 +61,119 @@ function resolveRuntime(rawConfig = {}) {
   if (configured !== undefined) {
     candidates.push(path.isAbsolute(configured) ? configured : path.resolve(profile, configured));
   }
+  candidates.push(path.join(managedRuntimeTarget(), 'niu.exe'));
   candidates.push(path.join(profile, 'node_modules', 'dsh-ops', 'runtime', 'win32-x64', 'niubash', 'niu.exe'));
   candidates.push(path.join(profile, 'node_modules', 'dsh-ops', 'runtime', 'win32-arm64', 'niubash', 'niu.exe'));
-  candidates.push(path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'dsh-ops', 'shells', 'niubash', 'niu.exe'));
+  candidates.push(path.join(home, 'dsh-ops', 'shells', 'niubash', 'niu.exe'));
+  const prepared = path.join(home, 'dsh-ops', 'shells', 'niubash-prepared');
+  try {
+    const versions = fs.readdirSync(prepared, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    for (const version of versions) candidates.push(path.join(prepared, version, 'niu.exe'));
+  } catch {
+    // No prepared dsh-ops cache is a normal standalone installation.
+  }
+  for (const candidate of candidates) {
+    const runtime = runtimeAt(candidate);
+    if (runtime !== undefined) return runtime;
+  }
+  return undefined;
+}
 
-  const file = candidates.find((candidate) => fs.statSync(candidate, { throwIfNoEntry: false })?.isFile());
-  if (file === undefined) {
-    throw new Error(`niu.exe not found. Checked: ${candidates.join(', ')}`);
+async function sha256File(file) {
+  const hash = createHash('sha256');
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function downloadArchive(url, destination) {
+  const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
+  try {
+    await execFileAsync(curl, [
+      '-L', '--fail', '--silent', '--show-error', '--retry', '2',
+      '--connect-timeout', '20', '--max-time', String(Math.floor(DOWNLOAD_TIMEOUT_MS / 1000)),
+      '--output', destination, url,
+    ], { timeout: DOWNLOAD_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
+  } catch (error) {
+    const detail = typeof error?.stderr === 'string' && error.stderr.trim() !== '' ? error.stderr.trim() : errorMessage(error);
+    throw new Error(`download failed (${url}): ${detail}`);
   }
-  const root = path.dirname(path.resolve(file));
-  const command = path.join(root, 'winuxcmd', 'usr', 'bin', 'winuxcmd.exe');
-  if (!fs.statSync(command, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(`winuxcmd.exe not found beside niu.exe at ${command}`);
+}
+
+async function extractArchive(archive, destination) {
+  try {
+    await execFileAsync('tar', ['-xzf', archive, '-C', destination], {
+      timeout: DOWNLOAD_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+    });
+  } catch (error) {
+    const detail = typeof error?.stderr === 'string' && error.stderr.trim() !== '' ? error.stderr.trim() : errorMessage(error);
+    throw new Error(`archive extraction failed: ${detail}`);
   }
-  return { file: path.resolve(file), root, command };
+}
+
+async function provisionRuntime(ctx, rawConfig, target) {
+  const parent = path.dirname(target);
+  await fs.promises.mkdir(parent, { recursive: true });
+  const scratch = await fs.promises.mkdtemp(path.join(parent, '.stage-'));
+  let movedAside;
+  try {
+    const url = typeof rawConfig.downloadUrl === 'string' && rawConfig.downloadUrl.trim() !== ''
+      ? rawConfig.downloadUrl.trim()
+      : DEFAULT_DOWNLOAD_URL;
+    const expected = typeof rawConfig.sha256 === 'string' && rawConfig.sha256.trim() !== ''
+      ? rawConfig.sha256.trim().toLowerCase()
+      : NIUBASH_SHA256;
+    const archive = path.join(scratch, NIUBASH_ARCHIVE);
+    ctx.logger?.info?.(`dsh-bash-niubash: downloading Niubash payload from ${url}`);
+    await downloadArchive(url, archive);
+    const actual = await sha256File(archive);
+    if (actual !== expected) {
+      throw new Error(`SHA-256 mismatch for ${NIUBASH_ARCHIVE}: expected ${expected}, got ${actual}`);
+    }
+    const unpacked = path.join(scratch, 'unpacked');
+    await fs.promises.mkdir(unpacked, { recursive: true });
+    await extractArchive(archive, unpacked);
+    await fs.promises.rm(archive, { force: true });
+    if (runtimeAt(path.join(unpacked, 'niu.exe')) === undefined) {
+      throw new Error('downloaded archive did not contain niu.exe with winuxcmd/usr/bin/winuxcmd.exe');
+    }
+    const already = runtimeAt(path.join(target, 'niu.exe'));
+    if (already !== undefined) return already;
+    if (fs.existsSync(target)) {
+      movedAside = `${target}.broken-${Date.now()}`;
+      try {
+        await fs.promises.rename(target, movedAside);
+      } catch {
+        movedAside = undefined;
+      }
+    }
+    try {
+      await fs.promises.rename(unpacked, target);
+    } catch (error) {
+      if (runtimeAt(path.join(target, 'niu.exe')) === undefined) throw error;
+    }
+    if (movedAside !== undefined) await fs.promises.rm(movedAside, { recursive: true, force: true });
+    movedAside = undefined;
+    const runtime = runtimeAt(path.join(target, 'niu.exe'));
+    if (runtime === undefined) throw new Error('provisioned Niubash runtime could not be verified after extraction');
+    ctx.logger?.info?.(`dsh-bash-niubash: Niubash payload ready at ${target}`);
+    return runtime;
+  } finally {
+    await fs.promises.rm(scratch, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function ensureProvisioned(ctx, rawConfig) {
+  const target = managedRuntimeTarget();
+  const existing = runtimeAt(path.join(target, 'niu.exe'));
+  if (existing !== undefined) return Promise.resolve(existing);
+  if (provisioning.has(target)) return provisioning.get(target);
+  const work = provisionRuntime(ctx, rawConfig, target).finally(() => provisioning.delete(target));
+  provisioning.set(target, work);
+  return work;
 }
 
 function buildEnvironment(ctx, exec, runtime) {
@@ -200,7 +329,7 @@ function withStatus(value) {
   return { ...value, status: completed ? 'completed' : 'failed' };
 }
 
-async function executeBash(ctx, runtime, args, exec = {}) {
+async function executeBash(ctx, loadRuntime, args, exec = {}) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
     return failed('invalid arguments: expected an object');
   }
@@ -231,6 +360,12 @@ async function executeBash(ctx, runtime, args, exec = {}) {
   const subprocess = ctx.get('subprocess');
   if (subprocess === undefined || typeof subprocess.spawn !== 'function') {
     return failed('EXECUTOR_UNAVAILABLE: the host subprocess service is unavailable', timeoutMs);
+  }
+  let runtime;
+  try {
+    runtime = await loadRuntime();
+  } catch (error) {
+    return failed(`EXECUTOR_UNAVAILABLE: Niubash runtime unavailable: ${errorMessage(error)}`, timeoutMs);
   }
   const env = buildEnvironment(ctx, exec, runtime);
   const controller = new AbortController();
@@ -286,7 +421,7 @@ async function executeBash(ctx, runtime, args, exec = {}) {
   }
 }
 
-function createBashTool(ctx, runtime) {
+function createBashTool(ctx, loadRuntime) {
   return {
     name: TOOL_NAME,
     description: 'Run a Bash command with Niubash, a native Bash shell for Windows, using its bundled WinuxCmd tools. Each call starts a fresh non-interactive shell in the session workspace. Use Bash syntax only; PowerShell is disabled. Output includes stdout, stderr and a nonzero exit marker; the full text of truncated streams is saved to a spill file. Before deleting or moving anything, verify the resolved absolute target. Commands run in the foreground and are stopped after timeoutMs (default 120000, max 600000).',
@@ -318,14 +453,29 @@ function createBashTool(ctx, runtime) {
       render: (_args, value) => [{ type: 'text', text: renderResult(value) }],
     },
     async execute(args, exec = {}) {
-      return executeBash(ctx, runtime, args, exec);
+      return executeBash(ctx, loadRuntime, args, exec);
     },
   };
 }
 
 export function apply(ctx, rawConfig = {}) {
-  const runtime = resolveRuntime(rawConfig);
-  const definition = createBashTool(ctx, runtime);
+  let runtime = findLocalRuntime(rawConfig);
+  const loadRuntime = async () => {
+    if (runtime !== undefined) return runtime;
+    if (rawConfig.autoDownload === false) {
+      throw new Error('no local Niubash payload was found and autoDownload is disabled; set bashPath to a niu.exe that has winuxcmd beside it');
+    }
+    runtime = await ensureProvisioned(ctx, rawConfig);
+    return runtime;
+  };
+  // Start provisioning in the background on first load so a fresh install is
+  // ready by the time the model calls bash. A failed prefetch is retried lazily.
+  if (runtime === undefined && rawConfig.autoDownload !== false) {
+    void loadRuntime().catch((error) => {
+      ctx.logger?.warn?.(`dsh-bash-niubash: automatic Niubash download failed; a later bash call will retry: ${errorMessage(error)}`);
+    });
+  }
+  const definition = createBashTool(ctx, loadRuntime);
   ctx.effect(() => ctx.tools.register(definition), 'dsh-bash-niubash: bash tool');
   ctx.effect(() => ctx.tools.guard((exec) => {
     if (exec?.name !== BLOCKED_TOOL) return undefined;

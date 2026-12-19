@@ -1,7 +1,7 @@
 {
   "name": "dsh-bash-niubash",
-  "version": "0.1.0",
-  "description": "Standalone DeepSeek Harness bundle that disables pwsh and exposes a native Bash tool powered by Niubash and WinuxCmd.",
+  "version": "0.2.0",
+  "description": "Standalone DeepSeek Harness bundle that disables pwsh and exposes a native Bash tool powered by a self-provisioning Niubash and WinuxCmd runtime.",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
