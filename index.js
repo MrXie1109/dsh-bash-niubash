@@ -53,7 +53,6 @@ function managedRuntimeTarget() {
 
 function findLocalRuntime(rawConfig = {}) {
   const profile = profileDirectory();
-  const home = dshHomeDirectory();
   const configured = typeof rawConfig.bashPath === 'string' && rawConfig.bashPath.trim() !== ''
     ? rawConfig.bashPath.trim()
     : undefined;
@@ -62,19 +61,6 @@ function findLocalRuntime(rawConfig = {}) {
     candidates.push(path.isAbsolute(configured) ? configured : path.resolve(profile, configured));
   }
   candidates.push(path.join(managedRuntimeTarget(), 'niu.exe'));
-  candidates.push(path.join(profile, 'node_modules', 'dsh-ops', 'runtime', 'win32-x64', 'niubash', 'niu.exe'));
-  candidates.push(path.join(profile, 'node_modules', 'dsh-ops', 'runtime', 'win32-arm64', 'niubash', 'niu.exe'));
-  candidates.push(path.join(home, 'dsh-ops', 'shells', 'niubash', 'niu.exe'));
-  const prepared = path.join(home, 'dsh-ops', 'shells', 'niubash-prepared');
-  try {
-    const versions = fs.readdirSync(prepared, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort();
-    for (const version of versions) candidates.push(path.join(prepared, version, 'niu.exe'));
-  } catch {
-    // No prepared dsh-ops cache is a normal standalone installation.
-  }
   for (const candidate of candidates) {
     const runtime = runtimeAt(candidate);
     if (runtime !== undefined) return runtime;
