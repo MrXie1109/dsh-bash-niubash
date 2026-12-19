@@ -35,7 +35,7 @@ Main properties:
 - DeepSeek Harness Desktop with the Host plugin API used here; tested on version `0.3.0-rc.4`.
 - Windows x64. An ARM64 lookup path exists in the code, but it has not been tested.
 - Node.js 20 or newer, for running the tests.
-- `tar` on `PATH`, plus either `curl` or GitHub CLI (`gh`), for automatic runtime download. When `gh` is available, it is tried first for the default release.
+- `curl` and `tar` on `PATH` for automatic runtime download. Partial downloads resume across retries and slow links are allowed up to 30 minutes. GitHub CLI (`gh`) is used as an optional fallback for the default release.
 
 Niubash does not need to be installed separately. You can still provide your own copy with the `bashPath` option.
 

@@ -35,7 +35,7 @@
 - 带本文所用 Host 插件 API 的 DeepSeek Harness Desktop；已在 `0.3.0-rc.4` 上测试。
 - Windows x64。代码中有 ARM64 查找路径，但尚未测试。
 - Node.js 20 或更高版本，用于运行测试。
-- `PATH` 中有 `tar`，以及 `curl` 或 GitHub CLI（`gh`），用于自动下载运行时。默认 Release 会优先尝试 `gh`。
+- `PATH` 中有 `curl` 和 `tar`，用于自动下载运行时。下载中断后再次尝试会断点续传，慢速网络最多允许 30 分钟。默认 Release 还把 GitHub CLI（`gh`）作为备用下载方式。
 
 不需要单独安装 Niubash。如果想使用自己的副本，可以通过 `bashPath` 指定。
 

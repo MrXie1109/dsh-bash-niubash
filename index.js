@@ -23,7 +23,8 @@ const NIUBASH_VERSION = '1.5.0';
 const NIUBASH_ARCHIVE = `niubash-win-x64-v${NIUBASH_VERSION}.tar.gz`;
 const NIUBASH_SHA256 = 'a28d6a78c708354e55f9d911bc228d2e967e306e174c18a208745503a57bd10a';
 const DEFAULT_DOWNLOAD_URL = `https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${NIUBASH_ARCHIVE}`;
-const DOWNLOAD_TIMEOUT_MS = 300_000;
+const DOWNLOAD_TIMEOUT_MS = 1_800_000;
+const EXTRACT_TIMEOUT_MS = 300_000;
 const provisioning = new Map();
 
 const errorMessage = (error) => error instanceof Error ? error.message : String(error);
@@ -78,8 +79,26 @@ async function sha256File(file) {
 
 async function downloadArchive(url, destination) {
   const failures = [];
-  // Prefer gh for the default release: it uses its own TLS stack and works on
-  // machines where schannel's revocation check blocks curl for GitHub assets.
+  const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
+  const curlArgs = [
+    '-L', '--fail', '--silent', '--show-error', '--retry', '5', '--retry-delay', '2',
+    '--connect-timeout', '20', '--max-time', String(Math.floor(DOWNLOAD_TIMEOUT_MS / 1000)),
+    '--speed-limit', '1024', '--speed-time', '60',
+    '--continue-at', '-', '--output', destination,
+  ];
+  // Windows Schannel otherwise refuses GitHub's CDN when the revocation
+  // service is unreachable on the local network.
+  if (process.platform === 'win32') curlArgs.push('--ssl-no-revoke');
+  curlArgs.push(url);
+  try {
+    await execFileAsync(curl, curlArgs, { timeout: DOWNLOAD_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
+    if ((fs.statSync(destination, { throwIfNoEntry: false })?.size ?? 0) > 0) return;
+    failures.push('curl produced no archive');
+  } catch (error) {
+    const detail = typeof error?.stderr === 'string' && error.stderr.trim() !== '' ? error.stderr.trim() : errorMessage(error);
+    failures.push(`curl: ${detail}`);
+  }
+  // Fallback for machines where curl is absent or its TLS stack is blocked.
   if (url === DEFAULT_DOWNLOAD_URL) {
     try {
       await execFileAsync('gh', [
@@ -97,25 +116,13 @@ async function downloadArchive(url, destination) {
       failures.push(`gh: ${detail}`);
     }
   }
-  const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
-  try {
-    await execFileAsync(curl, [
-      '-L', '--fail', '--silent', '--show-error', '--retry', '2',
-      '--connect-timeout', '20', '--max-time', String(Math.floor(DOWNLOAD_TIMEOUT_MS / 1000)),
-      '--output', destination, url,
-    ], { timeout: DOWNLOAD_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
-    return;
-  } catch (error) {
-    const detail = typeof error?.stderr === 'string' && error.stderr.trim() !== '' ? error.stderr.trim() : errorMessage(error);
-    failures.push(`curl: ${detail}`);
-  }
   throw new Error(`download failed (${url}): ${failures.join(' | ')}`);
 }
 
 async function extractArchive(archive, destination) {
   try {
     await execFileAsync('tar', ['-xzf', archive, '-C', destination], {
-      timeout: DOWNLOAD_TIMEOUT_MS,
+      timeout: EXTRACT_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
     });
   } catch (error) {
@@ -128,6 +135,7 @@ async function provisionRuntime(ctx, rawConfig, target) {
   const parent = path.dirname(target);
   await fs.promises.mkdir(parent, { recursive: true });
   const scratch = await fs.promises.mkdtemp(path.join(parent, '.stage-'));
+  const archive = path.join(parent, `.${NIUBASH_ARCHIVE}.partial`);
   let movedAside;
   try {
     const url = typeof rawConfig.downloadUrl === 'string' && rawConfig.downloadUrl.trim() !== ''
@@ -136,11 +144,11 @@ async function provisionRuntime(ctx, rawConfig, target) {
     const expected = typeof rawConfig.sha256 === 'string' && rawConfig.sha256.trim() !== ''
       ? rawConfig.sha256.trim().toLowerCase()
       : NIUBASH_SHA256;
-    const archive = path.join(scratch, NIUBASH_ARCHIVE);
     ctx.logger?.info?.(`dsh-bash-niubash: downloading Niubash payload from ${url}`);
     await downloadArchive(url, archive);
     const actual = await sha256File(archive);
     if (actual !== expected) {
+      await fs.promises.rm(archive, { force: true });
       throw new Error(`SHA-256 mismatch for ${NIUBASH_ARCHIVE}: expected ${expected}, got ${actual}`);
     }
     const unpacked = path.join(scratch, 'unpacked');
