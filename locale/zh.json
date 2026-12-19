@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Niubash Bash",
+    "description": "禁用 PowerShell，换成由 Niubash 和随附 WinuxCmd 驱动的原生 Bash 工具。"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Niubash Bash",
+    "description": "Disables PowerShell and exposes Bash, backed by Niubash and its bundled WinuxCmd tools."
+  }
+}
