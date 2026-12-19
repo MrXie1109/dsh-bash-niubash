@@ -17,10 +17,12 @@ const GRACE_MS = 3_000;
 const MAX_OUTPUT_BYTES = 64_000;
 const MAX_SPILL_BYTES = 64 * 1024 * 1024;
 const PLUGIN_VERSION = '0.2.0';
+const RELEASE_TAG = `v${PLUGIN_VERSION}`;
+const REPOSITORY = 'MrXie1109/dsh-bash-niubash';
 const NIUBASH_VERSION = '1.5.0';
 const NIUBASH_ARCHIVE = `niubash-win-x64-v${NIUBASH_VERSION}.tar.gz`;
 const NIUBASH_SHA256 = 'a28d6a78c708354e55f9d911bc228d2e967e306e174c18a208745503a57bd10a';
-const DEFAULT_DOWNLOAD_URL = `https://github.com/MrXie1109/dsh-bash-niubash/releases/download/v${PLUGIN_VERSION}/${NIUBASH_ARCHIVE}`;
+const DEFAULT_DOWNLOAD_URL = `https://github.com/${REPOSITORY}/releases/download/${RELEASE_TAG}/${NIUBASH_ARCHIVE}`;
 const DOWNLOAD_TIMEOUT_MS = 300_000;
 const provisioning = new Map();
 
@@ -75,6 +77,26 @@ async function sha256File(file) {
 }
 
 async function downloadArchive(url, destination) {
+  const failures = [];
+  // Prefer gh for the default release: it uses its own TLS stack and works on
+  // machines where schannel's revocation check blocks curl for GitHub assets.
+  if (url === DEFAULT_DOWNLOAD_URL) {
+    try {
+      await execFileAsync('gh', [
+        'release', 'download', RELEASE_TAG, '--repo', REPOSITORY,
+        '--pattern', NIUBASH_ARCHIVE, '--dir', path.dirname(destination), '--clobber',
+      ], {
+        timeout: DOWNLOAD_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, GH_PROMPT_DISABLED: '1' },
+      });
+      if ((fs.statSync(destination, { throwIfNoEntry: false })?.size ?? 0) > 0) return;
+      failures.push('gh release download produced no archive');
+    } catch (error) {
+      const detail = typeof error?.stderr === 'string' && error.stderr.trim() !== '' ? error.stderr.trim() : errorMessage(error);
+      failures.push(`gh: ${detail}`);
+    }
+  }
   const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
   try {
     await execFileAsync(curl, [
@@ -82,10 +104,12 @@ async function downloadArchive(url, destination) {
       '--connect-timeout', '20', '--max-time', String(Math.floor(DOWNLOAD_TIMEOUT_MS / 1000)),
       '--output', destination, url,
     ], { timeout: DOWNLOAD_TIMEOUT_MS, maxBuffer: 1024 * 1024 });
+    return;
   } catch (error) {
     const detail = typeof error?.stderr === 'string' && error.stderr.trim() !== '' ? error.stderr.trim() : errorMessage(error);
-    throw new Error(`download failed (${url}): ${detail}`);
+    failures.push(`curl: ${detail}`);
   }
+  throw new Error(`download failed (${url}): ${failures.join(' | ')}`);
 }
 
 async function extractArchive(archive, destination) {
